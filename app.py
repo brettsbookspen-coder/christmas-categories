@@ -88,13 +88,13 @@ CLASSIC_TITLES = [
     "the fir tree",
 ]
 
-CHRISTMAS_WORDS = re.compile(
-    r"christmas|xmas|santa|st\.? nick|saint nicholas|nativity|advent|yule|"
-    r"noel|nutcracker|reindeer|rudolph|grinch|mistletoe|north pole|elf on|"
-    r"elves|jingle|sleigh|stocking|december 25|holiday",
+# Category-romance imprints: these are always romance, even with sparse info
+ROMANCE_PUBLISHERS = re.compile(
+    r"harlequin|mills\s*&?\s*boon|love inspired|hqn|carina|silhouette|mira books|"
+    r"canary street|avon impulse|forever \(grand central\)|zebra|"
+    r"hallmark publishing|entangled",
     re.IGNORECASE,
 )
-WINTER_WORDS = re.compile(r"winter|snow|frost|ice|cold|blizzard|mitten", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------
 # Book lookup
@@ -123,6 +123,7 @@ def lookup_google_books(isbn: str) -> dict | None:
         "title": info.get("title", ""),
         "subtitle": info.get("subtitle", ""),
         "authors": info.get("authors", []),
+        "publisher": info.get("publisher", ""),
         "description": info.get("description", ""),
         "categories": info.get("categories", []),
         "pageCount": info.get("pageCount") or "",
@@ -157,6 +158,7 @@ def lookup_open_library(isbn: str) -> dict | None:
         "title": data.get("title", ""),
         "subtitle": data.get("subtitle", ""),
         "authors": [a.get("name", "") for a in data.get("authors", [])],
+        "publisher": ", ".join(p.get("name", "") for p in data.get("publishers", [])),
         "description": desc,
         "categories": [s.get("name", "") for s in data.get("subjects", [])][:25],
         "pageCount": data.get("number_of_pages") or "",
@@ -183,7 +185,7 @@ def lookup_book(isbn: str) -> dict | None:
     if not google:
         return openlib
     if openlib:
-        for k in ("description", "subtitle", "pageCount", "cover"):
+        for k in ("description", "subtitle", "publisher", "pageCount", "cover"):
             if not google.get(k) and openlib.get(k):
                 google[k] = openlib[k]
         google["categories"] = list(dict.fromkeys(google["categories"] + openlib["categories"]))
@@ -200,6 +202,7 @@ def all_text(book: dict) -> str:
         [
             book.get("title", ""),
             book.get("subtitle", ""),
+            book.get("publisher", ""),
             book.get("description", ""),
             " ".join(book.get("categories", [])),
         ]
@@ -207,7 +210,11 @@ def all_text(book: dict) -> str:
 
 
 def rule_classify(book: dict) -> dict | None:
-    """Return a result for obvious cases, or None to let the LLM decide."""
+    """Return a result for the dead-obvious cases, or None to let the AI decide.
+
+    Every scanned book is assumed to belong on the display, so rules never
+    send a book to Needs Review.
+    """
     title = f'{book.get("title", "")} {book.get("subtitle", "")}'.lower().replace("’", "'")
     for classic in CLASSIC_TITLES:
         if classic in title:
@@ -215,96 +222,95 @@ def rule_classify(book: dict) -> dict | None:
                 "category": "Christmas Classics",
                 "reason": "A universally recognized Christmas classic.",
             }
-    text = all_text(book)
-    if not CHRISTMAS_WORDS.search(text):
-        if WINTER_WORDS.search(text):
-            reason = "Winter/snow themed with no clear Christmas connection."
-        else:
-            reason = "No Christmas or holiday connection found in the book's info."
-        return {"category": NEEDS_REVIEW, "reason": reason}
+    if ROMANCE_PUBLISHERS.search(book.get("publisher", "")):
+        return {
+            "category": "Christmas Romance",
+            "reason": f'Published by {book["publisher"]}, a romance imprint.',
+        }
     return None
 
 
 def rule_fallback(book: dict) -> dict:
-    """Used only when the LLM is unavailable (no API key / API error)."""
+    """Used only when the AI is unavailable (no API key / API error)."""
     text = all_text(book).lower()
     pages = book.get("pageCount") or 0
     try:
         pages = int(pages)
     except (TypeError, ValueError):
         pages = 0
-    if "board book" in text or "board books" in text or "board_book" in text:
+    note = " (keyword rules - AI unavailable)"
+    if "board book" in text or "board_book" in text:
         cat = "Baby Christmas"
     elif any(w in text for w in ["cookbook", "cooking", "baking", "recipes", "crafts", "decorating", "diy"]):
         cat = "Christmas Creations"
     elif any(w in text for w in ["young adult", "teen"]):
         cat = "Y/A Christmas"
-    elif "juvenile" in text or "picture book" in text:
+    elif "juvenile" in text or "picture book" in text or "children" in text:
         cat = "Toddler Christmas" if 0 < pages <= 48 else "Children's Christmas"
     elif "romance" in text or "love story" in text:
         cat = "Christmas Romance"
-    elif any(w in text for w in ["mystery", "thriller", "detective", "suspense", "whodunit"]):
+    elif any(w in text for w in ["mystery", "thriller", "detective", "suspense", "whodunit", "crime"]):
         cat = "Christmas Mystery"
-    elif any(w in text for w in ["history", "traditions", "folklore", "social science", "music"]):
-        cat = "Christmas History"
     elif "fiction" in text:
         cat = "Christmas Fiction"
+    elif text.strip():
+        # Adult non-fiction of any kind (history, local, nature, music...)
+        cat = "Christmas History"
     else:
         return {"category": NEEDS_REVIEW, "reason": "Not enough information to choose a shelf."}
-    return {"category": cat, "reason": "Sorted by keyword rules (AI unavailable) - double-check."}
+    return {"category": cat, "reason": "Best guess from the book's genre" + note}
 
 
 # ---------------------------------------------------------------------------
 # LLM classification (Claude)
 # ---------------------------------------------------------------------------
-PROMPT = """You are a bookstore shelf-sorting assistant. Given a book's metadata, classify it into EXACTLY ONE of the 10 Christmas categories below, or "Needs Review" if ambiguous.
-CATEGORIES & SHELF CODES:
+PROMPT = """You are a bookstore shelf-sorting assistant for a store in Pendleton, Oregon.
 
-1. "Baby Christmas" -> "Shelf 1aBc" (Board books for babies/infants ages 0-2)
-2. "Toddler Christmas" -> "Shelf 1bTc" (Illustrated picture books for young children ages 2-5)
-3. "Children's Christmas" -> "Shelf 1cCc" (Chapter books and middle-grade novels for kids ages 6-12)
-4. "Y/A Christmas" -> "Shelf 2aYc" (Young Adult / Teen fiction ages 13-18)
-5. "Christmas Romance" -> "Shelf 3aRc" (Adult romance and holiday love stories)
-6. "Christmas Fiction" -> "Shelf 4aFc" (Adult general, literary, or family Christmas fiction not primarily romance or mystery)
-7. "Christmas Mystery" -> "Shelf 5aMc" (Christmas mysteries, cozy whodunits, suspense, or thrillers)
-8. "Christmas History" -> "Shelf 6aHc" (Non-fiction about Christmas history, traditions, folklore, music, or culture)
-9. "Christmas Classics" -> "Shelf 7aCc" (Famous classic Christmas stories such as A Christmas Carol, The Nutcracker, The Polar Express, or vintage holiday staples)
-10. "Christmas Creations" -> "Shelf 8aCc" (Christmas cookbooks, baking, crafts, decorating, or DIY)
+IMPORTANT CONTEXT: Every book scanned with this app has ALREADY been chosen by staff for the store's Christmas / holiday / seasonal display. Your job is NOT to decide whether the book is "Christmas enough." Your job is only to pick which of the 10 shelves below it goes on. A book belongs on the display even if its description never mentions Christmas - for example:
+- winter, snow, arctic, polar, cold-weather, or animal books
+- cozy, family, faith, or seasonal books of any kind
+- local / regional books (Pendleton, the Pendleton Round-Up, Eastern Oregon, the Pacific Northwest, the Old West, ranching, rodeo)
+- romance with no holiday keyword (e.g. a mass-market Harlequin)
 
-STRICT RULES:
+SHELVES (pick EXACTLY ONE - never invent a new category):
 
-* Return "Needs Review" (shelf: "Hold / Check Cover") if:
-a) The book is merely "winter" or "snow" themed with no clear Christmas/holiday connection.
-b) The metadata is too sparse to distinguish age group (e.g., Picture Book vs. Chapter Book) or genre.
-c) It is a multi-genre anthology or non-Christmas holiday book that doesn't clearly belong on the Christmas display.
-* Prioritize Classics ("Christmas Classics") over age/genre if the title is a universally recognized Christmas classic.
-* Use clues like "Board book", page count (<32 pages often indicates Toddler/Baby), and BISAC codes (e.g., JUV017010 = Juvenile Christmas) to separate Baby, Toddler, and Children's.
+1. "Baby Christmas" - board books for babies/infants ages 0-2
+2. "Toddler Christmas" - illustrated picture books for ages 2-5 (most hardcover/paperback picture books, roughly 24-48 pages)
+3. "Children's Christmas" - early readers, chapter books, middle-grade novels, and kids' non-fiction for ages 6-12
+4. "Y/A Christmas" - young adult / teen books ages 13-18
+5. "Christmas Romance" - adult romance and love stories of any kind (category romance, Harlequin, Hallmark-style, romantic suspense, inspirational romance)
+6. "Christmas Fiction" - adult fiction that isn't mainly romance or mystery (general, literary, family, western, historical, faith fiction, short-story collections)
+7. "Christmas Mystery" - mysteries, cozy whodunits, suspense, crime, thrillers
+8. "Christmas History" - ALL adult non-fiction that isn't a cookbook/craft book: history, traditions, folklore, music, faith, local and regional history (e.g. the Pendleton Round-Up), nature, animals, photography, memoir, essays, gift books
+9. "Christmas Classics" - universally recognized classic stories (A Christmas Carol, The Nutcracker, The Polar Express, How the Grinch Stole Christmas, 'Twas the Night Before Christmas, The Gift of the Magi, etc.) - this wins over age and genre
+10. "Christmas Creations" - cookbooks, baking, crafts, knitting/sewing, decorating, DIY, activity and coloring books
+
+HOW TO DECIDE:
+- First decide the AUDIENCE (baby, young child, older child, teen, adult), then the GENRE.
+- Use everything you have: the metadata below AND your own knowledge of the title, author, publisher, and series. Publisher and imprint are strong clues (Harlequin, Love Inspired, Mills & Boon, Avon = romance; Little Golden Books, picture-book imprints = Toddler; Scholastic chapter books = Children's).
+- Clues for kids' books: "Board book" = Baby. "Juvenile Fiction"/"Juvenile Nonfiction" with under ~48 pages = Toddler; longer = Children's. BISAC codes starting JUV = children's, YAF = young adult.
+- When unsure between two shelves, choose the more likely one and say so briefly in the reason. A best guess is far more useful than "Needs Review".
+
+"Needs Review" is a LAST RESORT. Use it ONLY when there is truly nothing to go on: no usable title, or a title so generic that even the audience (child vs. adult) cannot be guessed. Never use it just because Christmas isn't mentioned, because the book is winter-themed, or because the description is missing.
 
 BOOK METADATA:
 Title: {title}
 Subtitle: {subtitle}
 Authors: {authors}
+Publisher: {publisher}
 Description: {description}
 Subjects/BISAC: {categories}
 Page Count / Format: {pageCount} / {printType}
 Maturity Rating: {maturityRating}
 Published: {publishedDate}
 
-Respond with JSON:
-{{
-"title": "Clean Book Title",
-"author": "Primary Author",
-"category": "Exact Main Name or Needs Review",
-"shelf": "Exact Shelf Code or Hold / Check Cover",
-"reason": "One short sentence explaining why"
-}}"""
+Return the clean book title, the primary author, the exact category name, and one short sentence explaining why."""
 
 
 class Classification(BaseModel):
     title: str
     author: str
     category: CategoryName
-    shelf: str
     reason: str
 
 
@@ -318,11 +324,16 @@ def get_client():
     return _client
 
 
+def model_name() -> str:
+    return os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+
+
 def llm_classify(book: dict) -> dict:
     prompt = PROMPT.format(
         title=book.get("title") or "(unknown)",
         subtitle=book.get("subtitle") or "(none)",
         authors=", ".join(book.get("authors") or []) or "(unknown)",
+        publisher=book.get("publisher") or "(unknown)",
         description=(book.get("description") or "(none)")[:4000],
         categories="; ".join(book.get("categories") or []) or "(none)",
         pageCount=book.get("pageCount") or "(unknown)",
@@ -331,9 +342,9 @@ def llm_classify(book: dict) -> dict:
         publishedDate=book.get("publishedDate") or "(unknown)",
     )
     response = get_client().beta.messages.parse(
-        model=os.environ.get("CLAUDE_MODEL", "claude-opus-5-5"),
+        model=model_name(),
         max_tokens=4000,
-        output_config={"effort": "low"},
+        output_config={"effort": "medium"},
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         output_format=Classification,
@@ -343,6 +354,71 @@ def llm_classify(book: dict) -> dict:
         raise RuntimeError(f"No classification returned (stop_reason={response.stop_reason})")
     out = response.parsed_output
     return {"title": out.title, "author": out.author, "category": out.category, "reason": out.reason}
+
+
+WEB_LOOKUP_PROMPT = """Search the web for the book with ISBN {isbn}. Check bookseller or library listings for that exact ISBN.
+
+If you find it, reply in plain text with these lines:
+Title:
+Author:
+Publisher:
+Format (board book, picture book, paperback, mass market, etc.):
+Page count:
+Audience (baby, young children, middle grade, teen, adult):
+Genre:
+Short description:
+
+If you cannot find a listing for this exact ISBN, reply with exactly: NOT FOUND
+Do not guess a title you did not find."""
+
+
+def web_lookup(isbn: str) -> dict | None:
+    """Last-resort lookup when Google Books and Open Library have nothing.
+
+    Uses Claude's web search tool, so it costs a little more - it only runs
+    for books the free databases don't know.
+    """
+    messages = [{"role": "user", "content": WEB_LOOKUP_PROMPT.format(isbn=isbn)}]
+    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 3}]
+    response = None
+    for _ in range(3):  # continue if the server pauses a long search turn
+        response = get_client().messages.create(
+            model=model_name(),
+            max_tokens=4000,
+            output_config={"effort": "low"},
+            tools=tools,
+            messages=messages,
+        )
+        if response.stop_reason != "pause_turn":
+            break
+        messages = messages + [{"role": "assistant", "content": response.content}]
+    if response is None or response.stop_reason == "refusal":
+        return None
+    text = "\n".join(b.text for b in response.content if b.type == "text").strip()
+    if not text or "NOT FOUND" in text.upper():
+        return None
+
+    def field(name: str) -> str:
+        m = re.search(rf"^\W*{name}\W*:\s*(.+)$", text, re.IGNORECASE | re.MULTILINE)
+        return m.group(1).strip().strip("*").strip() if m else ""
+
+    title = field("Title")
+    if not title:
+        return None
+    author = field("Author")
+    return {
+        "title": title,
+        "subtitle": "",
+        "authors": [author] if author else [],
+        "publisher": field("Publisher"),
+        "description": text[:4000],
+        "categories": [g for g in (field("Genre"), field("Audience")) if g],
+        "pageCount": field("Page count"),
+        "printType": field(r"Format[^:]*"),
+        "maturityRating": "",
+        "publishedDate": "",
+        "cover": "",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +436,13 @@ def classify():
         return jsonify({"error": "That doesn't look like an ISBN. Try scanning again."}), 400
 
     book = lookup_book(isbn)
+    found_by = "book databases"
+    if (not book or not book.get("title")) and os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            book = web_lookup(isbn)
+            found_by = "web search"
+        except Exception as e:
+            app.logger.exception("Web lookup failed: %s", e)
     if not book or not book.get("title"):
         return jsonify(
             {
@@ -368,7 +451,7 @@ def classify():
                 "author": "Unknown Author",
                 "category": NEEDS_REVIEW,
                 "shelf": HOLD_SHELF,
-                "reason": "No book info found for this ISBN. Check the cover.",
+                "reason": "No listing found for this ISBN anywhere. Check the cover.",
             }
         )
 
@@ -406,6 +489,15 @@ def classify():
             "reason": result.get("reason", ""),
             "cover": book.get("cover", ""),
             "source": source,
+            # what the app saw - shown under "Details" to help spot bad data
+            "details": {
+                "found_by": found_by,
+                "publisher": book.get("publisher", ""),
+                "subjects": "; ".join(book.get("categories") or [])[:300],
+                "pages": book.get("pageCount", ""),
+                "format": book.get("printType", ""),
+                "sorted_by": "AI" if source == "ai" else "rules",
+            },
         }
     )
 

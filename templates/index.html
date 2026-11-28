@@ -26,6 +26,9 @@
   #shelf { text-align: center; font-size: 1.15rem; font-weight: 700; color: var(--green); }
   #reason { text-align: center; color: var(--muted); font-size: .95rem; margin-top: 8px; }
   #result { display: none; }
+  details { margin-top: 12px; font-size: .85rem; color: var(--muted); }
+  details summary { cursor: pointer; text-align: center; }
+  details div { margin-top: 6px; line-height: 1.5; }
   #status { text-align: center; color: var(--muted); min-height: 1.4em; }
   #reader { width: 100%; border-radius: 12px; overflow: hidden; }
   button { width: 100%; padding: 14px; font-size: 1.1rem; font-weight: 700; border: 0;
@@ -44,6 +47,7 @@
     <div id="category"></div>
     <div id="shelf"></div>
     <div id="reason"></div>
+    <details><summary>Details</summary><div id="details"></div></details>
     <button class="secondary" id="nextBtn">Scan Next Book</button>
   </div>
 
@@ -134,6 +138,11 @@ function show(d) {
   cat.classList.toggle('review', d.category === 'Needs Review');
   document.getElementById('shelf').textContent = d.shelf;
   document.getElementById('reason').textContent = d.reason || '';
+  const x = d.details || {};
+  const rows = [['ISBN', d.isbn], ['Found by', x.found_by], ['Sorted by', x.sorted_by],
+                ['Publisher', x.publisher], ['Format', x.format], ['Pages', x.pages], ['Subjects', x.subjects]];
+  document.getElementById('details').innerHTML = rows.filter(r => r[1])
+    .map(r => '<b>' + r[0] + ':</b> ' + esc(r[1])).join('<br>');
   resultEl.style.display = 'block';
   document.getElementById('scanCard').style.display = 'none';
   window.scrollTo({ top: 0, behavior: 'smooth' });
