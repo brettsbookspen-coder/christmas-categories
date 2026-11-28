@@ -23,7 +23,6 @@
   #category { margin: 14px auto 6px; padding: 14px; border-radius: 12px; text-align: center;
               font-size: 1.8rem; font-weight: 800; background: var(--gold); color: var(--red); }
   #category.review { background: var(--review); color: #5a2d00; }
-  #shelf { text-align: center; font-size: 1.15rem; font-weight: 700; color: var(--green); }
   #reason { text-align: center; color: var(--muted); font-size: .95rem; margin-top: 8px; }
   #result { display: none; }
   details { margin-top: 12px; font-size: .85rem; color: var(--muted); }
@@ -46,7 +45,6 @@
   <div class="card" id="result">
     <div id="book"></div>
     <div id="category"></div>
-    <div id="shelf"></div>
     <div id="reason"></div>
     <details><summary>Details</summary><div id="details"></div></details>
     <button class="secondary" id="nextBtn">Scan Next Book</button>
@@ -142,7 +140,6 @@ function show(d) {
   const cat = document.getElementById('category');
   cat.textContent = d.category;
   cat.classList.toggle('review', d.category === 'Needs Review');
-  document.getElementById('shelf').textContent = d.shelf;
   document.getElementById('reason').textContent = d.reason || '';
   const x = d.details || {};
   const rows = [['ISBN', d.isbn], ['Sorted by', x.sorted_by], ['Publisher', x.publisher],

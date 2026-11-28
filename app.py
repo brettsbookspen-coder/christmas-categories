@@ -102,6 +102,12 @@ ROMANCE_PUBLISHERS = re.compile(
 HTTP_TIMEOUT = 8
 
 
+def clean_author(name: str) -> str:
+    """Drop notes like "(romance fiction writer)" or "(Author)" after a name."""
+    name = re.sub(r"\s*[\(\[].*?[\)\]]", "", name or "")
+    return re.sub(r",\s*\d{4}-?(\d{4})?\.?$", "", name).strip(" ,;")
+
+
 def clean_isbn(raw: str) -> str:
     return re.sub(r"[^0-9Xx]", "", raw or "").upper()
 
@@ -232,23 +238,41 @@ def all_text(book: dict) -> str:
     )
 
 
+ROMANCE_SIGNALS = re.compile(
+    r"romance|love inspired|harlequin|mills & boon|love story|amish|bride|"
+    r"falls? (?:in love|for)|second chance|cowboy|rancher|sweetheart|"
+    r"heartwarming|hallmark|kiss|mistletoe|courtship|matchmak",
+    re.IGNORECASE,
+)
+MYSTERY_SIGNALS = re.compile(
+    r"mystery|mysteries|thriller|detective|suspense|whodunit|crime|murder|sleuth|killer",
+    re.IGNORECASE,
+)
+NONFICTION_SIGNALS = re.compile(
+    r"history|historical (?:account|study)|traditions|folklore|customs|biography|"
+    r"memoir|essays|social science|true story|devotional|non-?fiction|guide to|"
+    r"photograph|music|carols|nature|animals",
+    re.IGNORECASE,
+)
+
+
 def rule_classify(book: dict) -> dict | None:
     """Return a result for the dead-obvious cases, or None to let the AI decide.
 
     Every scanned book is assumed to belong on the display, so rules never
     send a book to Needs Review.
     """
-    title = f'{book.get("title", "")} {book.get("subtitle", "")}'.lower().replace("’", "'")
+    title = f'{book.get("title", "")} {book.get("subtitle", "")}'.lower().replace("\u2019", "'")
     for classic in CLASSIC_TITLES:
         if classic in title:
             return {
                 "category": "Christmas Classics",
                 "reason": "A universally recognized Christmas classic.",
             }
-    if ROMANCE_PUBLISHERS.search(book.get("publisher", "")):
+    if ROMANCE_PUBLISHERS.search(f'{book.get("publisher", "")} {title} {" ".join(book.get("categories", []))}'):
         return {
             "category": "Christmas Romance",
-            "reason": f'Published by {book["publisher"]}, a romance imprint.',
+            "reason": "Romance imprint (e.g. Harlequin / Love Inspired).",
         }
     return None
 
@@ -261,27 +285,28 @@ def rule_fallback(book: dict) -> dict:
         pages = int(pages)
     except (TypeError, ValueError):
         pages = 0
-    note = " (keyword rules - AI unavailable)"
+    is_kids = any(w in text for w in ["juvenile", "picture book", "children's", "ages 3", "ages 4", "ages 5", "kids"])
     if "board book" in text or "board_book" in text:
         cat = "Baby Christmas"
-    elif any(w in text for w in ["cookbook", "cooking", "baking", "recipes", "crafts", "decorating", "diy"]):
+    elif any(w in text for w in ["cookbook", "cooking", "baking", "recipes", "crafts", "knitting", "decorating", "diy", "coloring"]):
         cat = "Christmas Creations"
-    elif any(w in text for w in ["young adult", "teen"]):
+    elif any(w in text for w in ["young adult", "teen fiction", "ya fiction"]):
         cat = "Y/A Christmas"
-    elif "juvenile" in text or "picture book" in text or "children" in text:
+    elif is_kids:
         cat = "Toddler Christmas" if 0 < pages <= 48 else "Children's Christmas"
-    elif "romance" in text or "love story" in text:
+    elif ROMANCE_SIGNALS.search(text):
+        # romance wins over suspense: "romantic suspense" goes on the romance shelf
         cat = "Christmas Romance"
-    elif any(w in text for w in ["mystery", "thriller", "detective", "suspense", "whodunit", "crime"]):
+    elif MYSTERY_SIGNALS.search(text):
         cat = "Christmas Mystery"
-    elif "fiction" in text:
-        cat = "Christmas Fiction"
-    elif text.strip():
-        # Adult non-fiction of any kind (history, local, nature, music...)
+    elif NONFICTION_SIGNALS.search(text) and "fiction" not in text.replace("nonfiction", "").replace("non-fiction", ""):
         cat = "Christmas History"
+    elif text.strip():
+        # Most adult books on a Christmas display are novels
+        cat = "Christmas Fiction"
     else:
         return {"category": NEEDS_REVIEW, "reason": "Not enough information to choose a shelf."}
-    return {"category": cat, "reason": "Best guess from the book's genre" + note}
+    return {"category": cat, "reason": "Best guess from keywords (AI is off - add ANTHROPIC_API_KEY)."}
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +326,7 @@ SHELVES (pick EXACTLY ONE - never invent a new category):
 2. "Toddler Christmas" - illustrated picture books for ages 2-5 (most hardcover/paperback picture books, roughly 24-48 pages)
 3. "Children's Christmas" - early readers, chapter books, middle-grade novels, and kids' non-fiction for ages 6-12
 4. "Y/A Christmas" - young adult / teen books ages 13-18
-5. "Christmas Romance" - adult romance and love stories of any kind (category romance, Harlequin, Hallmark-style, romantic suspense, inspirational romance)
+5. "Christmas Romance" - adult romance and love stories of any kind (category romance, Harlequin, Love Inspired, Love Inspired Suspense, Hallmark-style, romantic suspense, inspirational / Amish romance, large-print editions of these)
 6. "Christmas Fiction" - adult fiction that isn't mainly romance or mystery (general, literary, family, western, historical, faith fiction, short-story collections)
 7. "Christmas Mystery" - mysteries, cozy whodunits, suspense, crime, thrillers
 8. "Christmas History" - ALL adult non-fiction that isn't a cookbook/craft book: history, traditions, folklore, music, faith, local and regional history (e.g. the Pendleton Round-Up), nature, animals, photography, memoir, essays, gift books
@@ -312,6 +337,8 @@ HOW TO DECIDE:
 - First decide the AUDIENCE (baby, young child, older child, teen, adult), then the GENRE.
 - Use everything you have: the metadata below AND your own knowledge of the title, author, publisher, and series. Publisher and imprint are strong clues (Harlequin, Love Inspired, Mills & Boon, Avon = romance; Little Golden Books, picture-book imprints = Toddler; Scholastic chapter books = Children's).
 - Clues for kids' books: "Board book" = Baby. "Juvenile Fiction"/"Juvenile Nonfiction" with under ~48 pages = Toddler; longer = Children's. BISAC codes starting JUV = children's, YAF = young adult.
+- Romantic suspense (e.g. Love Inspired Suspense, Harlequin Intrigue) goes on Romance, not Mystery. Amish Christmas novels are almost always Romance.
+- Large-print publishers (Thorndike, Wheeler, Center Point, Harlequin Large Print) say nothing about genre - judge the story itself.
 - When unsure between two shelves, choose the more likely one and say so briefly in the reason. A best guess is far more useful than "Needs Review".
 
 "Needs Review" is a LAST RESORT. Use it ONLY when there is truly nothing to go on: no usable title, or a title so generic that even the audience (child vs. adult) cannot be guessed. Never use it just because Christmas isn't mentioned, because the book is winter-themed, or because the description is missing.
@@ -530,7 +557,7 @@ def classify():
         else:
             notes.append("AI: skipped (no ANTHROPIC_API_KEY set)")
             result = rule_fallback(book)
-    return build_response(isbn, title, author, result, source, book, notes)
+    return build_response(isbn, title, clean_author(author), result, source, book, notes)
 
 
 PHOTO_PROMPT = """The attached photo shows a book (usually its front cover, sometimes the back or spine).
@@ -578,7 +605,7 @@ def classify_photo():
     if response.stop_reason == "refusal" or out is None:
         return jsonify({"error": "AI couldn't read the photo. Try a clearer shot of the front cover."}), 502
     result = {"category": out.category, "reason": out.reason}
-    return build_response(isbn, out.title, out.author, result, "photo", None, ["Read from cover photo"])
+    return build_response(isbn, out.title, clean_author(out.author), result, "photo", None, ["Read from cover photo"])
 
 
 @app.route("/status")
