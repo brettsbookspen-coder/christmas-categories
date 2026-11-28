@@ -14,6 +14,7 @@ Flow:
 Nothing is saved. No database, no inventory.
 """
 
+import json
 import os
 import re
 from typing import Literal
@@ -179,11 +180,16 @@ def describe_error(e: Exception) -> str:
     """Short, plain-English reason a lookup failed (shown under Details)."""
     status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
     if status == 429:
-        return "blocked: too many requests"
+        return "blocked: too many requests (free limit - wait a minute and try again)"
     if status in (401, 403):
         return f"refused ({status}): key missing, wrong, or not allowed"
     if status:
-        return f"error {status}"
+        msg = ""
+        try:
+            msg = e.response.json().get("error", {}).get("message", "")[:150]
+        except Exception:
+            pass
+        return f"error {status}" + (f": {msg}" if msg else "")
     if isinstance(e, requests.Timeout):
         return "timed out"
     if isinstance(e, requests.ConnectionError):
@@ -306,7 +312,7 @@ def rule_fallback(book: dict) -> dict:
         cat = "Christmas Fiction"
     else:
         return {"category": NEEDS_REVIEW, "reason": "Not enough information to choose a shelf."}
-    return {"category": cat, "reason": "Best guess from keywords (AI is off - add ANTHROPIC_API_KEY)."}
+    return {"category": cat, "reason": "Best guess from keywords (AI is off - check GEMINI_API_KEY)."}
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +370,118 @@ class Classification(BaseModel):
     reason: str
 
 
+CATEGORY_LIST = list(SHELVES) + [NEEDS_REVIEW]
+
+# ---------------------------------------------------------------------------
+# Which AI to use.
+#   GEMINI_API_KEY  -> Google Gemini (free tier)   <- default for this store
+#   ANTHROPIC_API_KEY -> Claude (paid API), used only if that key is set
+# ---------------------------------------------------------------------------
+
+
+def gemini_key() -> str:
+    return (
+        os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or os.environ.get("GEMINI_KEY")
+        or ""
+    )
+
+
+def ai_provider() -> str | None:
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "claude"
+    if gemini_key():
+        return "gemini"
+    return None
+
+
+def ai_ready() -> bool:
+    return ai_provider() is not None
+
+
+# ----------------------------- Gemini --------------------------------------
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_gemini_model = None
+
+
+def gemini_model() -> str:
+    """Use GEMINI_MODEL if set, else pick the newest stable free 'Flash' model."""
+    global _gemini_model
+    if os.environ.get("GEMINI_MODEL"):
+        return os.environ["GEMINI_MODEL"]
+    if _gemini_model:
+        return _gemini_model
+    try:
+        r = requests.get(
+            f"{GEMINI_BASE}/models",
+            headers={"x-goog-api-key": gemini_key()},
+            params={"pageSize": 1000},
+            timeout=HTTP_TIMEOUT,
+        )
+        r.raise_for_status()
+        names = [
+            m["name"].split("/")[-1]
+            for m in r.json().get("models", [])
+            if "generateContent" in m.get("supportedGenerationMethods", [])
+        ]
+        skip = ("lite", "image", "tts", "live", "audio", "exp", "preview", "8b", "thinking", "latest")
+        flash = [n for n in names if n.startswith("gemini-") and "flash" in n and not any(x in n for x in skip)]
+
+        def version(n):
+            m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+            return (float(m.group(1)) if m else 0, -len(n))
+
+        if flash:
+            _gemini_model = max(flash, key=version)
+            return _gemini_model
+    except Exception as e:
+        app.logger.warning("Could not list Gemini models: %s", e)
+    return "gemini-flash-latest"
+
+
+def gemini_generate(parts: list, schema: dict | None = None, search: bool = False) -> str:
+    global _gemini_model
+    body = {"contents": [{"role": "user", "parts": parts}]}
+    if schema:
+        body["generationConfig"] = {
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "temperature": 0.2,
+        }
+    if search:
+        body["tools"] = [{"google_search": {}}]
+    model = gemini_model()
+    r = requests.post(
+        f"{GEMINI_BASE}/models/{model}:generateContent",
+        headers={"x-goog-api-key": gemini_key()},
+        json=body,
+        timeout=90,
+    )
+    if r.status_code == 404 and not os.environ.get("GEMINI_MODEL") and model != "gemini-flash-latest":
+        _gemini_model = "gemini-flash-latest"  # auto-picked model vanished; use Google's alias
+        return gemini_generate(parts, schema, search)
+    r.raise_for_status()
+    candidates = r.json().get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini returned no answer")
+    content_parts = (candidates[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in content_parts if not p.get("thought")).strip()
+
+
+GEMINI_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "title": {"type": "STRING"},
+        "author": {"type": "STRING"},
+        "category": {"type": "STRING", "enum": CATEGORY_LIST},
+        "reason": {"type": "STRING"},
+    },
+    "required": ["title", "author", "category", "reason"],
+    "propertyOrdering": ["title", "author", "category", "reason"],
+}
+
+# ----------------------------- Claude --------------------------------------
 _client = None
 
 
@@ -375,7 +493,42 @@ def get_client():
 
 
 def model_name() -> str:
+    if ai_provider() == "gemini":
+        return gemini_model()
     return os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+
+
+# ----------------------------- Shared --------------------------------------
+def ai_classify(prompt: str, image: tuple[str, str] | None = None) -> dict:
+    """Ask the AI for {title, author, category, reason}. image = (media_type, base64)."""
+    if ai_provider() == "gemini":
+        parts = []
+        if image:
+            parts.append({"inlineData": {"mimeType": image[0], "data": image[1]}})
+        parts.append({"text": prompt})
+        text = gemini_generate(parts, schema=GEMINI_SCHEMA)
+        text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+        out = json.loads(text)
+        if out.get("category") not in CATEGORY_LIST:
+            raise RuntimeError(f"AI gave an unknown category: {out.get('category')}")
+        return {k: str(out.get(k, "")) for k in ("title", "author", "category", "reason")}
+
+    content = [{"type": "text", "text": prompt}]
+    if image:
+        content.insert(0, {"type": "image", "source": {"type": "base64", "media_type": image[0], "data": image[1]}})
+    response = get_client().beta.messages.parse(
+        model=model_name(),
+        max_tokens=4000,
+        output_config={"effort": "medium"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        output_format=Classification,
+        messages=[{"role": "user", "content": content}],
+    )
+    if response.stop_reason == "refusal" or response.parsed_output is None:
+        raise RuntimeError(f"No classification returned (stop_reason={response.stop_reason})")
+    out = response.parsed_output
+    return {"title": out.title, "author": out.author, "category": out.category, "reason": out.reason}
 
 
 def llm_classify(book: dict) -> dict:
@@ -391,19 +544,7 @@ def llm_classify(book: dict) -> dict:
         maturityRating=book.get("maturityRating") or "(unknown)",
         publishedDate=book.get("publishedDate") or "(unknown)",
     )
-    response = get_client().beta.messages.parse(
-        model=model_name(),
-        max_tokens=4000,
-        output_config={"effort": "medium"},
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-        output_format=Classification,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    if response.stop_reason == "refusal" or response.parsed_output is None:
-        raise RuntimeError(f"No classification returned (stop_reason={response.stop_reason})")
-    out = response.parsed_output
-    return {"title": out.title, "author": out.author, "category": out.category, "reason": out.reason}
+    return ai_classify(prompt)
 
 
 WEB_LOOKUP_PROMPT = """Search the web for the book with ISBN {isbn}. Check bookseller or library listings for that exact ISBN.
@@ -423,28 +564,25 @@ Do not guess a title you did not find."""
 
 
 def web_lookup(isbn: str) -> dict | None:
-    """Last-resort lookup when Google Books and Open Library have nothing.
-
-    Uses Claude's web search tool, so it costs a little more - it only runs
-    for books the free databases don't know.
-    """
-    messages = [{"role": "user", "content": WEB_LOOKUP_PROMPT.format(isbn=isbn)}]
-    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 3}]
-    response = None
-    for _ in range(3):  # continue if the server pauses a long search turn
-        response = get_client().messages.create(
-            model=model_name(),
-            max_tokens=4000,
-            output_config={"effort": "low"},
-            tools=tools,
-            messages=messages,
-        )
-        if response.stop_reason != "pause_turn":
-            break
-        messages = messages + [{"role": "assistant", "content": response.content}]
-    if response is None or response.stop_reason == "refusal":
-        return None
-    text = "\n".join(b.text for b in response.content if b.type == "text").strip()
+    """Last-resort lookup when Google Books and Open Library have nothing."""
+    prompt = WEB_LOOKUP_PROMPT.format(isbn=isbn)
+    if ai_provider() == "gemini":
+        text = gemini_generate([{"text": prompt}], search=True)
+    else:
+        messages = [{"role": "user", "content": prompt}]
+        tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 3}]
+        response = None
+        for _ in range(3):  # continue if the server pauses a long search turn
+            response = get_client().messages.create(
+                model=model_name(), max_tokens=4000, output_config={"effort": "low"},
+                tools=tools, messages=messages,
+            )
+            if response.stop_reason != "pause_turn":
+                break
+            messages = messages + [{"role": "assistant", "content": response.content}]
+        if response is None or response.stop_reason == "refusal":
+            return None
+        text = "\n".join(b.text for b in response.content if b.type == "text").strip()
     if not text or "NOT FOUND" in text.upper():
         return None
 
@@ -479,10 +617,6 @@ def index():
     return render_template("index.html")
 
 
-def ai_ready() -> bool:
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
-
-
 def build_response(isbn, title, author, result, source, book, notes):
     category = (result.get("category") or "").strip()
     if category not in SHELVES:
@@ -501,7 +635,7 @@ def build_response(isbn, title, author, result, source, book, notes):
             "source": source,
             # what the app saw - shown under "Details" to help spot problems
             "details": {
-                "sorted_by": {"ai": "AI", "photo": "AI (cover photo)"}.get(source, "rules"),
+                "sorted_by": {"ai": f"AI ({ai_provider()})", "photo": f"AI ({ai_provider()}, cover photo)"}.get(source, "rules"),
                 "publisher": book.get("publisher", ""),
                 "subjects": "; ".join(book.get("categories") or [])[:300],
                 "pages": book.get("pageCount", ""),
@@ -529,7 +663,7 @@ def classify():
                 app.logger.exception("Web lookup failed: %s", e)
                 notes.append(f"Web search: {describe_error(e)}")
         else:
-            notes.append("Web search: skipped (no ANTHROPIC_API_KEY set)")
+            notes.append("Web search: skipped (no GEMINI_API_KEY set)")
     if not book or not book.get("title"):
         return build_response(
             isbn, "", "",
@@ -555,7 +689,7 @@ def classify():
                 notes.append(f"AI: {describe_error(e)}")
                 result = rule_fallback(book)
         else:
-            notes.append("AI: skipped (no ANTHROPIC_API_KEY set)")
+            notes.append("AI: skipped (no GEMINI_API_KEY set)")
             result = rule_fallback(book)
     return build_response(isbn, title, clean_author(author), result, source, book, notes)
 
@@ -570,7 +704,7 @@ Then sort it onto a shelf using the rules below.
 @app.route("/api/classify-photo", methods=["POST"])
 def classify_photo():
     if not ai_ready():
-        return jsonify({"error": "Photo sorting needs ANTHROPIC_API_KEY set in Render."}), 400
+        return jsonify({"error": "Photo sorting needs GEMINI_API_KEY set in Render."}), 400
     data = request.get_json(silent=True) or {}
     image = data.get("image", "")
     media_type = "image/jpeg"
@@ -581,31 +715,13 @@ def classify_photo():
         return jsonify({"error": "No photo received. Try again."}), 400
     isbn = clean_isbn(data.get("isbn", ""))
     extra = f"The book's ISBN is {isbn}." if isbn else ""
-
     try:
-        response = get_client().beta.messages.parse(
-            model=model_name(),
-            max_tokens=4000,
-            output_config={"effort": "medium"},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            output_format=Classification,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image}},
-                    {"type": "text", "text": PHOTO_PROMPT.format(extra=extra)},
-                ],
-            }],
-        )
+        out = ai_classify(PHOTO_PROMPT.format(extra=extra), image=(media_type, image))
     except Exception as e:
         app.logger.exception("Photo classification failed: %s", e)
         return jsonify({"error": f"AI couldn't read the photo ({describe_error(e)})."}), 502
-    out = response.parsed_output
-    if response.stop_reason == "refusal" or out is None:
-        return jsonify({"error": "AI couldn't read the photo. Try a clearer shot of the front cover."}), 502
-    result = {"category": out.category, "reason": out.reason}
-    return build_response(isbn, out.title, clean_author(out.author), result, "photo", None, ["Read from cover photo"])
+    result = {"category": out["category"], "reason": out["reason"]}
+    return build_response(isbn, out["title"], clean_author(out["author"]), result, "photo", None, ["Read from cover photo"])
 
 
 @app.route("/status")
@@ -613,22 +729,23 @@ def status():
     """Open /status in a browser to check the setup (never shows key values)."""
     notes = []
     test = lookup_book("9780439708180", notes)  # Harry Potter - in every database
+    provider = ai_provider()
     lines = [
-        f"ANTHROPIC_API_KEY set: {'yes' if ai_ready() else 'NO - AI sorting, web search and photos are off'}",
+        f"GEMINI_API_KEY set: {'yes' if gemini_key() else 'NO'}",
         f"GOOGLE_BOOKS_API_KEY set: {'yes' if os.environ.get('GOOGLE_BOOKS_API_KEY') else 'no'}",
-        f"Model: {model_name()}",
-        f"Test lookup: {'OK' if test else 'FAILED'} - " + " | ".join(notes),
+        f"AI in use: {provider or 'NONE - AI sorting, web search and photos are off'}",
     ]
-    if ai_ready():
+    if provider:
+        lines.append(f"AI model: {model_name()}")
+    lines.append(f"Test book lookup: {'OK' if test else 'FAILED'} - " + " | ".join(notes))
+    if provider:
         try:
-            get_client().messages.create(
-                model=model_name(), max_tokens=50, output_config={"effort": "low"},
-                messages=[{"role": "user", "content": "Reply OK"}],
-            )
-            lines.append("AI connection: OK")
+            out = llm_classify({"title": "Covert Amish Christmas", "authors": ["Mary Alford"],
+                                "publisher": "Love Inspired Suspense", "pageCount": 282})
+            lines.append(f"AI test: OK - sorted a test book as {out['category']}")
         except Exception as e:
-            lines.append(f"AI connection: FAILED - {describe_error(e)}")
-    return "<pre style='font-size:16px'>" + "\n".join(lines) + "</pre>"
+            lines.append(f"AI test: FAILED - {describe_error(e)}")
+    return "<pre style='font-size:16px;white-space:pre-wrap'>" + "\n".join(lines) + "</pre>"
 
 
 @app.route("/health")

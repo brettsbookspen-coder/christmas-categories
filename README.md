@@ -23,9 +23,12 @@ Christmas category and shelf it belongs on. Nothing is saved.
 - `Procfile`, `requirements.txt`, `runtime.txt` – deployment
 
 ## Environment variables
-- `ANTHROPIC_API_KEY` (required for AI sorting; without it the app uses simple keyword rules)
-- `GOOGLE_BOOKS_API_KEY` (optional, avoids Google rate limits)
-- `CLAUDE_MODEL` (optional, defaults to `claude-opus-5-5`)
+- `GEMINI_API_KEY` – Google Gemini key (free tier). Powers AI sorting, cover photos and web lookups.
+- `GOOGLE_BOOKS_API_KEY` – free, makes book lookups reliable
+- `GEMINI_MODEL` (optional) – force a specific Gemini model; otherwise the newest stable Flash model is used
+- `ANTHROPIC_API_KEY` (optional, paid) – use Claude instead of Gemini
+
+Open `/status` on the site to check the setup.
 
 ## Run locally
 ```
