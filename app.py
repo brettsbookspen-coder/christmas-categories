@@ -169,19 +169,42 @@ def lookup_open_library(isbn: str) -> dict | None:
     }
 
 
-def lookup_book(isbn: str) -> dict | None:
+def describe_error(e: Exception) -> str:
+    """Short, plain-English reason a lookup failed (shown under Details)."""
+    status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
+    if status == 429:
+        return "blocked: too many requests"
+    if status in (401, 403):
+        return f"refused ({status}): key missing, wrong, or not allowed"
+    if status:
+        return f"error {status}"
+    if isinstance(e, requests.Timeout):
+        return "timed out"
+    if isinstance(e, requests.ConnectionError):
+        return "couldn't connect"
+    return f"{type(e).__name__}: {str(e)[:120]}"
+
+
+def lookup_book(isbn: str, notes: list) -> dict | None:
     google = None
     try:
         google = lookup_google_books(isbn)
+        notes.append("Google Books: found" if google else "Google Books: no record")
     except Exception as e:
         app.logger.warning("Google Books lookup failed: %s", e)
+        msg = describe_error(e)
+        if "too many" in msg and not os.environ.get("GOOGLE_BOOKS_API_KEY"):
+            msg += " (add a GOOGLE_BOOKS_API_KEY to fix)"
+        notes.append(f"Google Books: {msg}")
     openlib = None
     # Open Library is a fallback, and also fills in gaps (subjects, format)
     if not google or not google.get("description") or not google.get("categories"):
         try:
             openlib = lookup_open_library(isbn)
+            notes.append("Open Library: found" if openlib else "Open Library: no record")
         except Exception as e:
             app.logger.warning("Open Library lookup failed: %s", e)
+            notes.append(f"Open Library: {describe_error(e)}")
     if not google:
         return openlib
     if openlib:
@@ -429,30 +452,63 @@ def index():
     return render_template("index.html")
 
 
+def ai_ready() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def build_response(isbn, title, author, result, source, book, notes):
+    category = (result.get("category") or "").strip()
+    if category not in SHELVES:
+        category = NEEDS_REVIEW
+    shelf = SHELVES.get(category, HOLD_SHELF)
+    book = book or {}
+    return jsonify(
+        {
+            "isbn": isbn,
+            "title": title or "Unknown Book",
+            "author": author or "Unknown Author",
+            "category": category,
+            "shelf": shelf,
+            "reason": result.get("reason", ""),
+            "cover": book.get("cover", ""),
+            "source": source,
+            # what the app saw - shown under "Details" to help spot problems
+            "details": {
+                "sorted_by": {"ai": "AI", "photo": "AI (cover photo)"}.get(source, "rules"),
+                "publisher": book.get("publisher", ""),
+                "subjects": "; ".join(book.get("categories") or [])[:300],
+                "pages": book.get("pageCount", ""),
+                "format": book.get("printType", ""),
+                "lookup": " | ".join(notes),
+            },
+        }
+    )
+
+
 @app.route("/api/classify", methods=["POST"])
 def classify():
     isbn = clean_isbn((request.get_json(silent=True) or {}).get("isbn", ""))
     if len(isbn) not in (10, 13):
         return jsonify({"error": "That doesn't look like an ISBN. Try scanning again."}), 400
 
-    book = lookup_book(isbn)
-    found_by = "book databases"
-    if (not book or not book.get("title")) and os.environ.get("ANTHROPIC_API_KEY"):
-        try:
-            book = web_lookup(isbn)
-            found_by = "web search"
-        except Exception as e:
-            app.logger.exception("Web lookup failed: %s", e)
+    notes = []
+    book = lookup_book(isbn, notes)
     if not book or not book.get("title"):
-        return jsonify(
-            {
-                "isbn": isbn,
-                "title": "Unknown Book",
-                "author": "Unknown Author",
-                "category": NEEDS_REVIEW,
-                "shelf": HOLD_SHELF,
-                "reason": "No listing found for this ISBN anywhere. Check the cover.",
-            }
+        if ai_ready():
+            try:
+                book = web_lookup(isbn)
+                notes.append("Web search: found" if book else "Web search: no listing")
+            except Exception as e:
+                app.logger.exception("Web lookup failed: %s", e)
+                notes.append(f"Web search: {describe_error(e)}")
+        else:
+            notes.append("Web search: skipped (no ANTHROPIC_API_KEY set)")
+    if not book or not book.get("title"):
+        return build_response(
+            isbn, "", "",
+            {"category": NEEDS_REVIEW,
+             "reason": "Couldn't find this ISBN online. Tap 'Photo of Cover' and the AI will read the book itself."},
+            "rules", None, notes,
         )
 
     title = book["title"]
@@ -461,45 +517,91 @@ def classify():
     result = rule_classify(book)
     source = "rules"
     if result is None:
-        if os.environ.get("ANTHROPIC_API_KEY"):
+        if ai_ready():
             try:
                 result = llm_classify(book)
                 source = "ai"
-                # keep clean title/author from the AI if it gave one
                 title = result.get("title") or title
                 author = result.get("author") or author
             except Exception as e:
                 app.logger.exception("Claude classification failed: %s", e)
+                notes.append(f"AI: {describe_error(e)}")
                 result = rule_fallback(book)
         else:
+            notes.append("AI: skipped (no ANTHROPIC_API_KEY set)")
             result = rule_fallback(book)
+    return build_response(isbn, title, author, result, source, book, notes)
 
-    category = result["category"].strip()
-    shelf = SHELVES.get(category, HOLD_SHELF)
-    if category not in SHELVES:
-        category = NEEDS_REVIEW
 
-    return jsonify(
-        {
-            "isbn": isbn,
-            "title": title,
-            "author": author,
-            "category": category,
-            "shelf": shelf,
-            "reason": result.get("reason", ""),
-            "cover": book.get("cover", ""),
-            "source": source,
-            # what the app saw - shown under "Details" to help spot bad data
-            "details": {
-                "found_by": found_by,
-                "publisher": book.get("publisher", ""),
-                "subjects": "; ".join(book.get("categories") or [])[:300],
-                "pages": book.get("pageCount", ""),
-                "format": book.get("printType", ""),
-                "sorted_by": "AI" if source == "ai" else "rules",
-            },
-        }
-    )
+PHOTO_PROMPT = """The attached photo shows a book (usually its front cover, sometimes the back or spine).
+Read it carefully: the title, the author, the publisher or imprint logo (e.g. Harlequin, Love Inspired, Little Golden Books), series names, the blurb if visible, the art style, and any age or format clues (board book, picture book, chapter book, mass-market paperback, cookbook).
+Then sort it onto a shelf using the rules below.
+{extra}
+""" + PROMPT.split("BOOK METADATA:")[0] + """Return the book title and author exactly as printed (or "Unknown" if unreadable), the exact category name, and one short sentence explaining why."""
+
+
+@app.route("/api/classify-photo", methods=["POST"])
+def classify_photo():
+    if not ai_ready():
+        return jsonify({"error": "Photo sorting needs ANTHROPIC_API_KEY set in Render."}), 400
+    data = request.get_json(silent=True) or {}
+    image = data.get("image", "")
+    media_type = "image/jpeg"
+    m = re.match(r"data:(image/[a-z]+);base64,(.*)$", image, re.DOTALL)
+    if m:
+        media_type, image = m.group(1), m.group(2)
+    if not image:
+        return jsonify({"error": "No photo received. Try again."}), 400
+    isbn = clean_isbn(data.get("isbn", ""))
+    extra = f"The book's ISBN is {isbn}." if isbn else ""
+
+    try:
+        response = get_client().beta.messages.parse(
+            model=model_name(),
+            max_tokens=4000,
+            output_config={"effort": "medium"},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            output_format=Classification,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image}},
+                    {"type": "text", "text": PHOTO_PROMPT.format(extra=extra)},
+                ],
+            }],
+        )
+    except Exception as e:
+        app.logger.exception("Photo classification failed: %s", e)
+        return jsonify({"error": f"AI couldn't read the photo ({describe_error(e)})."}), 502
+    out = response.parsed_output
+    if response.stop_reason == "refusal" or out is None:
+        return jsonify({"error": "AI couldn't read the photo. Try a clearer shot of the front cover."}), 502
+    result = {"category": out.category, "reason": out.reason}
+    return build_response(isbn, out.title, out.author, result, "photo", None, ["Read from cover photo"])
+
+
+@app.route("/status")
+def status():
+    """Open /status in a browser to check the setup (never shows key values)."""
+    notes = []
+    test = lookup_book("9780439708180", notes)  # Harry Potter - in every database
+    lines = [
+        f"ANTHROPIC_API_KEY set: {'yes' if ai_ready() else 'NO - AI sorting, web search and photos are off'}",
+        f"GOOGLE_BOOKS_API_KEY set: {'yes' if os.environ.get('GOOGLE_BOOKS_API_KEY') else 'no'}",
+        f"Model: {model_name()}",
+        f"Test lookup: {'OK' if test else 'FAILED'} - " + " | ".join(notes),
+    ]
+    if ai_ready():
+        try:
+            get_client().messages.create(
+                model=model_name(), max_tokens=50, output_config={"effort": "low"},
+                messages=[{"role": "user", "content": "Reply OK"}],
+            )
+            lines.append("AI connection: OK")
+        except Exception as e:
+            lines.append(f"AI connection: FAILED - {describe_error(e)}")
+    return "<pre style='font-size:16px'>" + "\n".join(lines) + "</pre>"
 
 
 @app.route("/health")
