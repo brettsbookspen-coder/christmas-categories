@@ -668,7 +668,7 @@ def classify():
         return build_response(
             isbn, "", "",
             {"category": NEEDS_REVIEW,
-             "reason": "Couldn't find this ISBN online. Tap 'Photo of Cover' and the AI will read the book itself."},
+             "reason": "Couldn't find this ISBN online. Tap the red thumb to take a photo of the cover."},
             "rules", None, notes,
         )
 
